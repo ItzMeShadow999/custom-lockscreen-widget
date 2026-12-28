@@ -1,0 +1,36 @@
+// @tag Widget
+// ==WidgetInfo==
+// name=Retro Player
+// ==/WidgetInfo==
+
+// ==Settings==
+color|body|Body color|#FFC8C8C8
+color|screen|Screen text color|#FF00E000
+// ==/Settings==
+
+// ==WidgetXAML==
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="300" Padding="14" CornerRadius="14" Background="{set:body}">
+  <StackPanel>
+    <Border Padding="10" Background="#FF111111">
+      <StackPanel>
+        <TextBlock Text="{title|NO MUSIC}" FontFamily="Consolas" FontSize="18" Foreground="{set:screen}" TextTrimming="CharacterEllipsis"/>
+        <TextBlock Text="{artist}" FontFamily="Consolas" FontSize="14" Foreground="{set:screen}" TextTrimming="CharacterEllipsis"/>
+      </StackPanel>
+    </Border>
+    <ProgressBar Value="{progress}" Maximum="100" Margin="0,10" Foreground="#FF0000FF" Background="#FF111111"/>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+      <Border x:Name="media_prev" Padding="18,8" Margin="3" Background="#FF9A9A9A">
+        <TextBlock Text="&#xE892;" FontFamily="Segoe MDL2 Assets" Foreground="#FF111111"/>
+      </Border>
+      <Border x:Name="media_playpause" Padding="18,8" Margin="3" Background="#FF9A9A9A">
+        <TextBlock Text="{playicon}" FontFamily="Segoe MDL2 Assets" Foreground="#FF111111"/>
+      </Border>
+      <Border x:Name="media_next" Padding="18,8" Margin="3" Background="#FF9A9A9A">
+        <TextBlock Text="&#xE893;" FontFamily="Segoe MDL2 Assets" Foreground="#FF111111"/>
+      </Border>
+    </StackPanel>
+  </StackPanel>
+</Border>
+// ==/WidgetXAML==
