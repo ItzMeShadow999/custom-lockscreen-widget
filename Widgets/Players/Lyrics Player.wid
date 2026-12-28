@@ -1,0 +1,41 @@
+// @tag Widget
+// ==WidgetInfo==
+// name=Lyrics Player
+// ==/WidgetInfo==
+
+// ==Settings==
+color|lyric|Current lyric color|#FFFFFFFF
+color|next|Next lyric color|#FFC9DCF5
+toggle|art|Show album art|on
+// ==/Settings==
+
+// ==WidgetXAML==
+<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Width="600">
+  <!-- lyrics -->
+  <TextBlock Text="{lyric}" Height="80" FontSize="30" FontWeight="Bold" Foreground="{set:lyric}" TextWrapping="Wrap" TextAlignment="Center"/>
+  <TextBlock Text="{nextlyric}" Height="60" FontSize="22" Foreground="{set:next}" TextWrapping="Wrap" TextAlignment="Center"/>
+  <!-- /lyrics -->
+  <!-- player -->
+  <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+    <Border Visibility="{set:art}" x:Name="media_art" Width="130" Height="130" CornerRadius="10" Background="#40FFFFFF"/>
+    <StackPanel Width="450" Margin="20,0,0,0" VerticalAlignment="Center">
+      <TextBlock Text="{artist}" FontSize="18" Foreground="#FFE4EEFC" TextTrimming="CharacterEllipsis"/>
+      <TextBlock Text="{title|No music}" FontSize="28" FontWeight="Bold" Foreground="White" TextTrimming="CharacterEllipsis"/>
+      <ProgressBar Value="{progress}" Maximum="100" Margin="0,12,0,6" Foreground="White" Background="#FF7F9FD0"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+        <Border x:Name="media_prev" Padding="16,6" Background="Transparent">
+          <TextBlock Text="&#xE892;" FontFamily="Segoe MDL2 Assets" FontSize="22" Foreground="White"/>
+        </Border>
+        <Border x:Name="media_playpause" Padding="16,6" Background="Transparent">
+          <TextBlock Text="{playicon}" FontFamily="Segoe MDL2 Assets" FontSize="26" Foreground="White"/>
+        </Border>
+        <Border x:Name="media_next" Padding="16,6" Background="Transparent">
+          <TextBlock Text="&#xE893;" FontFamily="Segoe MDL2 Assets" FontSize="22" Foreground="White"/>
+        </Border>
+      </StackPanel>
+    </StackPanel>
+  </StackPanel>
+  <!-- /player -->
+</StackPanel>
+// ==/WidgetXAML==
