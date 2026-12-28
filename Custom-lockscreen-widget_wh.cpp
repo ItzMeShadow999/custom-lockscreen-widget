@@ -2,7 +2,7 @@
 // @id              custom-lockscreen-widget
 // @name            Custom Lock Screen Widget
 // @description     Replace the lock screen's widget area with your own text, images and looping videos (one or many), placed wherever you like.
-// @version         1.0.0
+// @version         1.1.0
 // @author          ItzMeShadow999
 // @license         GPL-3.0-only
 // @github          https://github.com/ItzMeShadow999
@@ -123,6 +123,8 @@ A `toggle` gives `Visible` or `Collapsed`.
 
 ### XAML extras
 - `x:Name="media_art"` on an `Image`, `Border`, `Ellipse` or `Rectangle` shows the cover.
+- `Tag="file:cat.png"` on the same elements shows a picture from the widget's own
+  folder. Keep it next to the `.wid`; adding, forking and exporting copy it.
 - `media_playpause`, `media_prev`, `media_next` on a `Border` with a background
   control the music.
 - `{data:key|fallback}` inserts a data file value as text.
@@ -7766,8 +7768,12 @@ struct Song {
     Clock::time_point polled{}, artRetry{};
 };
 std::unique_ptr<Song> g_song;
+std::map<std::wstring, std::pair<FILETIME, wuxm::Imaging::BitmapImage>> g_images;
 
-void Reset() { g_song.reset(); }
+void Reset() {
+    g_song.reset();
+    g_images.clear();
+}
 
 Song& PollSong() {
     if (!g_song) g_song = std::make_unique<Song>();
@@ -7874,6 +7880,54 @@ void ApplyArt(const wux::FrameworkElement& root) {
     if (auto image = element.try_as<wuxc::Image>()) image.Source(song.art);
     else if (auto border = element.try_as<wuxc::Border>()) border.Background(brush);
     else if (auto shape = element.try_as<wuxs::Shape>()) shape.Fill(brush);
+}
+
+wuxm::Imaging::BitmapImage LoadImageFile(const std::wstring& path) {
+    FILETIME written{};
+    if (!GetFileWriteTime(path, written)) return nullptr;
+    auto found = g_images.find(path);
+    if (found != g_images.end() && !FileTimeChanged(written, found->second.first)) return found->second.second;
+    std::vector<BYTE> bytes;
+    std::wstring error;
+    if (!ReadFileBytes(path, bytes, 64ull * 1024 * 1024, error)) return nullptr;
+    try {
+        wuxm::Imaging::BitmapImage image;
+        image.SetSource(MakeMemoryStream(bytes));
+        g_images.insert_or_assign(path, std::make_pair(written, image));
+        return image;
+    } catch (winrt::hresult_error const& e) {
+        DiagLog(L"Widget image failed (0x%08X): %s", (uint32_t)e.code(), path.c_str());
+        return nullptr;
+    }
+}
+
+void ApplyFiles(const wux::UIElement& element, const std::wstring& widget) {
+    if (!element) return;
+    if (auto fe = element.try_as<wux::FrameworkElement>()) {
+        const std::wstring tag = winrt::unbox_value_or<winrt::hstring>(fe.Tag(), L"").c_str();
+        const std::wstring file = tag.rfind(L"file:", 0) == 0 ? tag.substr(5) : L"";
+        if (!file.empty() && file.find_first_of(L"\\/:") == std::wstring::npos) {
+            const size_t slash = widget.find_last_of(L'/');
+            const std::wstring folder = slash == std::wstring::npos ? L"" : widget.substr(0, slash + 1);
+            if (auto source = LoadImageFile(ResolvePath(folder + file))) {
+                wuxm::ImageBrush brush;
+                brush.ImageSource(source);
+                brush.Stretch(wuxm::Stretch::UniformToFill);
+                if (auto image = fe.try_as<wuxc::Image>()) image.Source(source);
+                else if (auto border = fe.try_as<wuxc::Border>()) border.Background(brush);
+                else if (auto shape = fe.try_as<wuxs::Shape>()) shape.Fill(brush);
+            }
+        }
+    }
+    if (auto panel = element.try_as<wuxc::Panel>()) {
+        for (auto const& child : panel.Children()) ApplyFiles(child, widget);
+    } else if (auto border = element.try_as<wuxc::Border>()) {
+        ApplyFiles(border.Child(), widget);
+    } else if (auto view = element.try_as<wuxc::Viewbox>()) {
+        ApplyFiles(view.Child(), widget);
+    } else if (auto content = element.try_as<wuxc::ContentControl>()) {
+        ApplyFiles(content.Content().try_as<wux::UIElement>(), widget);
+    }
 }
 
 std::wstring ArtKey(const std::wstring& xaml) {
@@ -8437,6 +8491,7 @@ void Show(const wuxc::StackPanel& panel, std::shared_ptr<clockkit::ArtState>& st
     }
     React(root, state);
     builtin::ApplyArt(root);
+    builtin::ApplyFiles(root, name);
     Wire(root);
 }
 }
@@ -8709,7 +8764,9 @@ void ReloadWidget(const WidgetSpec& spec, WidgetRuntime& rt) {
                 break;
             }
             std::wstring text = ReadTextFileUtf8(path, error);
-            if (!error.empty()) {
+            if (spec.legacy && error.rfind(L"File not found", 0) == 0) {
+                rt.text.Text(L"Add widgets from the Lock screen widgets tray icon");
+            } else if (!error.empty()) {
                 ShowError(rt, error);
             } else {
                 rt.text.Text(text.empty() ? L"(no content)" : text);
@@ -11019,6 +11076,7 @@ winrt::fire_and_forget RenderShot(std::wstring name, std::wstring xaml) {
             view.MaxHeight(800);
             view.Child(root);
             builtin::ApplyArt(root);
+            builtin::ApplyFiles(root, name);
             wuxc::Canvas host;
             host.Children().Append(view);
             g_island.Content(host);
@@ -13086,6 +13144,22 @@ void CopyTree(const std::wstring& from, const std::wstring& to, bool grant) {
     FindClose(find);
 }
 
+void CopyImages(const std::wstring& widgetPath, const std::wstring& from, const std::wstring& to, bool grant) {
+    std::wstring error;
+    const std::wstring text = ReadTextFileUtf8(widgetPath, error);
+    for (PCWSTR open : {L"Tag=\"file:", L"Tag='file:"}) {
+        const wchar_t quote = open[4];
+        for (size_t at = text.find(open); at != std::wstring::npos; at = text.find(open, at + 1)) {
+            const size_t start = at + wcslen(open), end = text.find(quote, start);
+            if (end == std::wstring::npos) break;
+            const std::wstring file = text.substr(start, end - start);
+            if (!PlainName(file) || !PathFileExistsW((from + file).c_str())) continue;
+            CreateDirectoryW(to.substr(0, to.size() - 1).c_str(), nullptr);
+            if (CopyFileW((from + file).c_str(), (to + file).c_str(), FALSE) && grant) GrantRead(to + file);
+        }
+    }
+}
+
 bool InstallCustomWidget(const std::wstring& folder, const std::wstring& name, bool& allowed, std::wstring& installed) {
     EnsureContentDir();
     if (custom::IsWid(name)) {
@@ -13109,6 +13183,7 @@ bool InstallCustomWidget(const std::wstring& folder, const std::wstring& name, b
             return false;
         }
         GrantRead(to);
+        CopyImages(to, folder, ContentDir() + title + L"\\", true);
         const std::wstring data = ContentDir() + custom::DataName(installed);
         if (!PathFileExistsW(data.c_str())) WriteUtf8(data, L"");
         GrantRead(data);
@@ -13130,6 +13205,7 @@ bool InstallCustomWidget(const std::wstring& folder, const std::wstring& name, b
                 }
             }
             GrantRead(to);
+            if (file == name) CopyImages(to, folder, ContentDir() + title + L"\\", true);
         }
     }
     return true;
@@ -13338,6 +13414,8 @@ void ExportLayout() {
                 const size_t slash = source.find(L'/');
                 if (slash != std::wstring::npos) {
                     CopyTree(ContentDir() + source.substr(0, slash), stage + L"\\" + Stem(name) + L".files", false);
+                } else {
+                    CopyImages(ContentDir() + source, ContentDir(), stage + L"\\" + Stem(name) + L".files\\", false);
                 }
             }
             if (ok) item.text = L"{xaml}" + name;
@@ -13720,6 +13798,7 @@ bool ForkWidget(int hit, const std::wstring& as = L"") {
         const std::wstring copied = folder + from.substr(from.find_last_of(L'\\'));
         if (slash != std::wstring::npos) made = MoveFileW(copied.c_str(), file.c_str()) != FALSE;
         else made = CopyFileW(from.c_str(), file.c_str(), TRUE) != FALSE;
+        if (slash == std::wstring::npos) CopyImages(file, ContentDir(), folder + L"\\", true);
     } else {
         CreateDirectoryW(folder.c_str(), nullptr);
         made = WriteUtf8(file, L"// ==WidgetInfo==\n// name=" + title +
@@ -15274,6 +15353,9 @@ DWORD WINAPI ThreadProc(LPVOID) {
     RegisterClassSimple(kTrayClass, TrayProc, nullptr);
 
     EnsureContentDir();
+    if (!PathFileExistsW(CfgFile().c_str()) && !PathFileExistsW(g_settings.contentPath.c_str())) {
+        WriteUtf8(CfgFile(), L"# Lock screen widgets. Written by the Windhawk tray editor.\r\n");
+    }
     GrantRead(g_settings.contentPath);
     GrantRead(CfgFile());
     g_icon = MakeIcon(GetSystemMetrics(SM_CXSMICON));
