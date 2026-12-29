@@ -2,7 +2,7 @@
 // @id              custom-lockscreen-widget
 // @name            Custom Lock Screen Widget
 // @description     Replace the lock screen's widget area with your own text, images and looping videos (one or many), placed wherever you like.
-// @version         1.2.1
+// @version         1.3.0
 // @author          ItzMeShadow999
 // @license         GPL-3.0-only
 // @github          https://github.com/ItzMeShadow999
@@ -11925,27 +11925,81 @@ float SnapAxis(float lo, float len, const std::vector<float>& lines, float reach
     return shift;
 }
 
-// Shift+drag: align to the screen's middle and edges, and to the other items.
-void SnapDrag(Item& it) {
+// The box an item covers, rotation included.
+RectF Bounds(Graphics& g, const Item& i) {
+    const RectF r = ItemRect(g, i);
+    const double a = i.rot * 3.14159265358979 / 180, c = fabs(cos(a)), s = fabs(sin(a));
+    const float w = (float)(r.Width * c + r.Height * s), h = (float)(r.Width * s + r.Height * c);
+    return RectF(r.X + (r.Width - w) / 2, r.Y + (r.Height - h) / 2, w, h);
+}
+
+// The screen's middle, edges and corner margin, then the same lines of every other item.
+void SnapLines(Graphics& g, const Item& it, std::vector<float>& xs, std::vector<float>& ys) {
     const SIZE p = PanelSize();
-    Graphics g(g_panel);
-    auto bounds = [&](const Item& i) {
-        const RectF r = ItemRect(g, i);
-        const double a = i.rot * 3.14159265358979 / 180, c = fabs(cos(a)), s = fabs(sin(a));
-        const float w = (float)(r.Width * c + r.Height * s), h = (float)(r.Width * s + r.Height * c);
-        return RectF(r.X + (r.Width - w) / 2, r.Y + (r.Height - h) / 2, w, h);
-    };
+    const float m = p.cy * 0.03f;
     // The screen comes first, so it wins a tie.
-    std::vector<float> xs{p.cx / 2.0f, 0.0f, (float)p.cx}, ys{p.cy / 2.0f, 0.0f, (float)p.cy};
+    xs = {p.cx / 2.0f, 0.0f, (float)p.cx, m, p.cx - m};
+    ys = {p.cy / 2.0f, 0.0f, (float)p.cy, m, p.cy - m};
     for (auto& other : g_items) {
         if (&other == &it || (other.kind == kElement && other.hide)) continue;
-        const RectF r = bounds(other);
+        const RectF r = Bounds(g, other);
         xs.insert(xs.end(), {r.X + r.Width / 2, r.X, r.X + r.Width});
         ys.insert(ys.end(), {r.Y + r.Height / 2, r.Y, r.Y + r.Height});
     }
-    const RectF me = bounds(it);
-    it.x = Clampd(it.x + SnapAxis(me.X, me.Width, xs, (float)S(10), g_guideX) / p.cx, 0, 1);
-    it.y = Clampd(it.y + SnapAxis(me.Y, me.Height, ys, (float)S(10), g_guideY) / p.cy, 0, 1);
+}
+
+// Moves me off each box it overlaps, the shortest way that stays on screen.
+// shortcut: a few passes only, so in a crowded corner some overlap can remain.
+RectF PushOut(RectF me, const std::vector<RectF>& boxes, float w, float h, float& gx, float& gy) {
+    for (int pass = 0; pass < 4; pass++) {
+        bool hit = false;
+        for (const RectF& o : boxes) {
+            const float left = o.X - (me.X + me.Width), right = o.X + o.Width - me.X;
+            const float up = o.Y - (me.Y + me.Height), down = o.Y + o.Height - me.Y;
+            if (left > -0.5f || right < 0.5f || up > -0.5f || down < 0.5f) continue;
+            float best = 1e9f, dx = 0, dy = 0;
+            auto consider = [&](float x, float y) {
+                const float d = std::fabs(x + y);
+                if (d >= best || me.X + x < -0.5f || me.X + me.Width + x > w + 0.5f ||
+                    me.Y + y < -0.5f || me.Y + me.Height + y > h + 0.5f) return;
+                best = d, dx = x, dy = y;
+            };
+            consider(left, 0), consider(right, 0), consider(0, up), consider(0, down);
+            if (dx != 0) gx = dx == left ? o.X : o.X + o.Width;
+            if (dy != 0) gy = dy == up ? o.Y : o.Y + o.Height;
+            me.X += dx, me.Y += dy;
+            hit = hit || dx != 0 || dy != 0;
+        }
+        if (!hit) break;
+    }
+    return me;
+}
+
+// Shift+drag: snap to the lines above, then stop widgets from covering each other.
+void SnapDrag(Item& it) {
+    const SIZE p = PanelSize();
+    Graphics g(g_panel);
+    std::vector<float> xs, ys;
+    SnapLines(g, it, xs, ys);
+    RectF me = Bounds(g, it);
+    const float sx = SnapAxis(me.X, me.Width, xs, (float)S(10), g_guideX);
+    const float sy = SnapAxis(me.Y, me.Height, ys, (float)S(10), g_guideY);
+    me.X += sx, me.Y += sy;
+    float px = 0, py = 0;
+    // Backgrounds (behind the clock, or half the screen or more) are meant to be covered.
+    auto background = [&](const Item& i, const RectF& r) { return i.behind || r.Width * r.Height >= 0.5f * p.cx * p.cy; };
+    if (!background(it, me)) {
+        std::vector<RectF> boxes;
+        for (auto& other : g_items) {
+            if (&other == &it || (other.kind == kElement && other.hide)) continue;
+            const RectF r = Bounds(g, other);
+            if (!background(other, r)) boxes.push_back(r);
+        }
+        const RectF to = PushOut(me, boxes, (float)p.cx, (float)p.cy, g_guideX, g_guideY);
+        px = to.X - me.X, py = to.Y - me.Y;
+    }
+    it.x = Clampd(it.x + (sx + px) / p.cx, 0, 1);
+    it.y = Clampd(it.y + (sy + py) / p.cy, 0, 1);
 }
 
 const PCWSTR kStandIns[] = {L"Add widgets", L"@media", L"@status", L"@clock", L"@date", L"@pin"};
@@ -12099,7 +12153,7 @@ void PaintPreview(Graphics& g) {
         }
     }
     if (!clockDrawn) drawClock();
-    if (g_drag) {
+    if (g_drag || g_resizing) {
         Pen guide(Color(230, 255, 90, 160), 1.0f);
         if (g_guideX >= 0) g.DrawLine(&guide, std::fmin(g_guideX, pw - 1), 0.0f, std::fmin(g_guideX, pw - 1), ph);
         if (g_guideY >= 0) g.DrawLine(&guide, 0.0f, std::fmin(g_guideY, ph - 1), pw, std::fmin(g_guideY, ph - 1));
@@ -12120,7 +12174,7 @@ void UpdateHint() {
     if (it) {
         auto pc = [](double v) { return std::to_wstring(std::lround(v * 100)) + L"%"; };
         s = L"X " + pc(it->x) + L"  Y " + pc(it->y) + L"  Size " + pc(it->w) + L" x " + pc(it->h) + L"  Rot " +
-            std::to_wstring(std::lround(it->rot)) + L" deg  |  drag = move, wheel = resize, Ctrl+wheel = rotate";
+            std::to_wstring(std::lround(it->rot)) + L" deg  |  drag = move, Shift = snap, wheel = resize, Ctrl+wheel = rotate";
     }
     SetWindowTextW(g_hint, s.c_str());
 }
@@ -12556,6 +12610,26 @@ std::wstring ElementDialog() {
     return result;
 }
 
+// Empty when the file fits; the limits match what the preview and lock screen will load.
+std::wstring TooLarge(const std::wstring& path, Kind kind) {
+    const ULONGLONG limit = kind == kImage ? 64ull << 20 : kind == kVideo ? 256ull << 20 : 64ull << 10;
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return L"";  // the copy or read reports it
+    const ULONGLONG size = ((ULONGLONG)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    if (size <= limit) return L"";
+    auto text = [](ULONGLONG n) {
+        return n >= 1ull << 20 ? std::to_wstring((n + (1 << 20) - 1) >> 20) + L" MB"
+                               : std::to_wstring((n + 1023) >> 10) + L" KB";
+    };
+    return path.substr(path.find_last_of(L"\\/") + 1) + L" is too large to preview (" + text(size) +
+           L", the limit is " + text(limit) + L"), so it was not added.";
+}
+
+void ShowTooLarge(const std::wstring& why) {
+    Status(why);
+    MessageBoxW(g_form, why.c_str(), L"File too large", MB_OK | MB_ICONERROR);
+}
+
 void AddMedia() {
     std::vector<WCHAR> buf(32768, L'\0');
     OPENFILENAMEW ofn{};
@@ -12580,8 +12654,14 @@ void AddMedia() {
     for (; *p; p += wcslen(p) + 1) files.push_back(first + L"\\" + p);
 
     EnsureContentDir();
+    std::wstring rejected;
     for (auto& src : files) {
         std::wstring name = src.substr(src.find_last_of(L'\\') + 1);
+        const std::wstring why = TooLarge(src, KindFromFile(name));
+        if (!why.empty()) {
+            rejected += why + L"\n";
+            continue;
+        }
         std::wstring dest = ContentDir() + name;
         if (_wcsicmp(src.c_str(), dest.c_str())) {
             Status(L"Copying " + name + L" ...");
@@ -12605,6 +12685,7 @@ void AddMedia() {
         g_sel = (int)g_items.size() - 1;
         Changed();
     }
+    if (!rejected.empty()) ShowTooLarge(rejected);
 }
 
 
@@ -13468,6 +13549,11 @@ void CopyImages(const std::wstring& widgetPath, const std::wstring& from, const 
 
 bool InstallCustomWidget(const std::wstring& folder, const std::wstring& name, bool& allowed, std::wstring& installed) {
     EnsureContentDir();
+    const std::wstring why = TooLarge(folder + name, kTextFile);
+    if (!why.empty()) {
+        ShowTooLarge(why);
+        return false;
+    }
     if (custom::IsWid(name)) {
         const std::wstring source = folder + name;
         std::wstring err, text = ReadTextFileUtf8(source, err);
@@ -13824,6 +13910,11 @@ void DeleteSaved(const std::wstring& name) {
 }
 
 void AddSaved(const std::wstring& name) {
+    const std::wstring why = TooLarge(ContentDir() + name, kTextFile);
+    if (!why.empty()) {
+        ShowTooLarge(why);
+        return;
+    }
     bool allowed = true;
     if (custom::IsWid(name) && !PathFileExistsW(ScriptPath(name).c_str())) {
         std::wstring err, text = ReadTextFileUtf8(ContentDir() + name, err);
@@ -15279,10 +15370,10 @@ LRESULT CALLBACK FormProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 double g_grabDist = 1, g_grabSize = 0, g_grabW = 0;
-PointF g_grabCenter;
+PointF g_grabCenter, g_grabHalf;
 
 bool StartResize(HWND h, int x, int y);
-void DoResize(int x, int y);
+void DoResize(int x, int y, bool snap);
 
 bool StartResize(HWND h, int x, int y) {
     Item* it = Sel();
@@ -15298,6 +15389,8 @@ bool StartResize(HWND h, int x, int y) {
         g_grabDist = std::max(1.0, hypot(x - (double)g_grabCenter.X, y - (double)g_grabCenter.Y));
         g_grabSize = it->size;
         g_grabW = it->w;
+        g_grabHalf = PointF(r.Width / 2, r.Height / 2);
+        g_guideX = g_guideY = -1;
         g_resizing = true;
         SetCapture(h);
         return true;
@@ -15305,12 +15398,40 @@ bool StartResize(HWND h, int x, int y) {
     return false;
 }
 
-void DoResize(int x, int y) {
+void DoResize(int x, int y, bool snap) {
     Item* it = Sel();
     if (!it) return;
+    g_guideX = g_guideY = -1;
+    double textScale = 0;
+    // shortcut: rotated items do not snap while resizing.
+    if (snap && it->rot == 0) {
+        Graphics g(g_panel);
+        std::vector<float> xs, ys;
+        SnapLines(g, *it, xs, ys);
+        const float reach = (float)S(10);
+        float gx = -1, gy = -1;
+        if (IsText(*it)) {
+            // Text scales as a whole, so only the closer of the two edges can land on a line.
+            const double f = hypot(x - (double)g_grabCenter.X, y - (double)g_grabCenter.Y) / g_grabDist;
+            const float sideX = x < g_grabCenter.X ? -1.0f : 1.0f, sideY = y < g_grabCenter.Y ? -1.0f : 1.0f;
+            const float ex = g_grabCenter.X + sideX * (float)(g_grabHalf.X * f);
+            const float ey = g_grabCenter.Y + sideY * (float)(g_grabHalf.Y * f);
+            const float sx = SnapAxis(ex, 0, xs, reach, gx), sy = SnapAxis(ey, 0, ys, reach, gy);
+            if (gx >= 0 && (gy < 0 || std::fabs(sx) <= std::fabs(sy))) {
+                textScale = std::fabs(gx - g_grabCenter.X) / std::max(1.0f, g_grabHalf.X);
+                g_guideX = gx;
+            } else if (gy >= 0) {
+                textScale = std::fabs(gy - g_grabCenter.Y) / std::max(1.0f, g_grabHalf.Y);
+                g_guideY = gy;
+            }
+        } else {
+            x += (int)std::lround(SnapAxis((float)x, 0, xs, reach, g_guideX));
+            y += (int)std::lround(SnapAxis((float)y, 0, ys, reach, g_guideY));
+        }
+    }
     const double dx = x - (double)g_grabCenter.X, dy = y - (double)g_grabCenter.Y;
     if (IsText(*it)) {
-        const double f = hypot(dx, dy) / g_grabDist;
+        const double f = textScale > 0 ? textScale : hypot(dx, dy) / g_grabDist;
         it->size = Clampd(g_grabSize * f, 0.005, 0.5);
         if (g_grabW > 0) it->w = Clampd(g_grabW * f, 0.05, 1);
     } else {
@@ -15447,7 +15568,7 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_MOUSEMOVE:
             if (GetFocus() != h && GetForegroundWindow() == g_form) SetFocus(h);
             if (g_resizing) {
-                DoResize(x, y);
+                DoResize(x, y, (w & MK_SHIFT) != 0);
             } else if (g_drag && Sel()) {
                 SIZE p = PanelSize();
                 Sel()->x = Clampd((x - g_dx) / p.cx, 0, 1);
