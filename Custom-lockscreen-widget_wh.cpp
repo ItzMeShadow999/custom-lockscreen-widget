@@ -2,7 +2,7 @@
 // @id              custom-lockscreen-widget
 // @name            Custom Lock Screen Widget
 // @description     Replace the lock screen's widget area with your own text, images and looping videos (one or many), placed wherever you like.
-// @version         1.1.0
+// @version         1.2.0
 // @author          ItzMeShadow999
 // @license         GPL-3.0-only
 // @github          https://github.com/ItzMeShadow999
@@ -8765,7 +8765,7 @@ void ReloadWidget(const WidgetSpec& spec, WidgetRuntime& rt) {
             }
             std::wstring text = ReadTextFileUtf8(path, error);
             if (spec.legacy && error.rfind(L"File not found", 0) == 0) {
-                rt.text.Text(L"Add widgets from the Lock screen widgets tray icon");
+                rt.text.Visibility(wux::Visibility::Collapsed);
             } else if (!error.empty()) {
                 ShowError(rt, error);
             } else {
@@ -10157,7 +10157,7 @@ HFONT g_font;
 HICON g_icon;
 HICON g_bigIcon = nullptr;
 UINT g_taskbarCreated;
-double g_dpi = 1.0;
+double g_dpi = 1.0, g_screenDpi = 1.0;  // g_dpi shrinks to fit the editor; this one does not
 std::vector<Item> g_items;
 std::vector<RECT> g_screens;
 int g_sel = -1;
@@ -11551,7 +11551,7 @@ void StyledClock(Graphics& g, float pw, float ph) {
     const auto& s = clockkit::g_settings;
     const std::wstring& style = s.clockStyle;
     const int screenPx = _wtoi(WindowString(g_numH).c_str());
-    const float k = (float)(ph / ((screenPx > 0 ? screenPx : 1080) / g_dpi));
+    const float k = (float)(ph / ((screenPx > 0 ? screenPx : 1080) / g_screenDpi));
     std::wstring kind = L"clearline";
     float scale = 1.55f;
     if (style == L"glassCutout") kind = L"stencil", scale = 1.38f;
@@ -11686,6 +11686,44 @@ void ReadWall(int w, int h) {
     }
 }
 
+float g_guideX = -1, g_guideY = -1;
+
+// Moves a box (lo, len) so its edge or middle lands on the nearest line within reach.
+float SnapAxis(float lo, float len, const std::vector<float>& lines, float reach, float& guide) {
+    float best = reach, shift = 0;
+    guide = -1;
+    for (float line : lines) {
+        for (int k = 0; k < 3; k++) {
+            const float d = line - (lo + len * k / 2);
+            if (std::fabs(d) < best) best = std::fabs(d), shift = d, guide = line;
+        }
+    }
+    return shift;
+}
+
+// Shift+drag: align to the screen's middle and edges, and to the other items.
+void SnapDrag(Item& it) {
+    const SIZE p = PanelSize();
+    Graphics g(g_panel);
+    auto bounds = [&](const Item& i) {
+        const RectF r = ItemRect(g, i);
+        const double a = i.rot * 3.14159265358979 / 180, c = fabs(cos(a)), s = fabs(sin(a));
+        const float w = (float)(r.Width * c + r.Height * s), h = (float)(r.Width * s + r.Height * c);
+        return RectF(r.X + (r.Width - w) / 2, r.Y + (r.Height - h) / 2, w, h);
+    };
+    // The screen comes first, so it wins a tie.
+    std::vector<float> xs{p.cx / 2.0f, 0.0f, (float)p.cx}, ys{p.cy / 2.0f, 0.0f, (float)p.cy};
+    for (auto& other : g_items) {
+        if (&other == &it || (other.kind == kElement && other.hide)) continue;
+        const RectF r = bounds(other);
+        xs.insert(xs.end(), {r.X + r.Width / 2, r.X, r.X + r.Width});
+        ys.insert(ys.end(), {r.Y + r.Height / 2, r.Y, r.Y + r.Height});
+    }
+    const RectF me = bounds(it);
+    it.x = Clampd(it.x + SnapAxis(me.X, me.Width, xs, (float)S(10), g_guideX) / p.cx, 0, 1);
+    it.y = Clampd(it.y + SnapAxis(me.Y, me.Height, ys, (float)S(10), g_guideY) / p.cy, 0, 1);
+}
+
 void PaintPreview(Graphics& g) {
     KeepInView();
     SIZE p = PanelSize();
@@ -11700,6 +11738,19 @@ void PaintPreview(Graphics& g) {
         LinearGradientBrush wall(RectF(0, 0, pw, ph), Color(255, 24, 28, 40), Color(255, 70, 44, 92),
                                  LinearGradientModeForwardDiagonal);
         g.FillRectangle(&wall, 0.0f, 0.0f, pw, ph);
+    }
+
+    // Stand-ins for what Windows itself draws. Display only, never saved.
+    for (PCWSTR match : {L"Add widgets", L"@media", L"@status"}) {
+        const std::wstring key = Lower(match);
+        bool listed = false;
+        for (auto& it : g_items) listed |= it.kind == kElement && Lower(it.match) == key;
+        if (listed) continue;
+        const RectF r = ItemRect(g, NewElement(match));
+        Pen dashed(Color(90, 255, 255, 255));
+        dashed.SetDashStyle(DashStyleDash);
+        g.DrawRectangle(&dashed, r);
+        Str(g, match, r, (float)S(11), Color(150, 255, 255, 255), FontStyleRegular, true);
     }
 
     bool hasClock = false, hasDate = false;
@@ -11828,6 +11879,11 @@ void PaintPreview(Graphics& g) {
         }
     }
     if (!clockDrawn) drawClock();
+    if (g_drag) {
+        Pen guide(Color(230, 255, 90, 160), 1.0f);
+        if (g_guideX >= 0) g.DrawLine(&guide, std::fmin(g_guideX, pw - 1), 0.0f, std::fmin(g_guideX, pw - 1), ph);
+        if (g_guideY >= 0) g.DrawLine(&guide, 0.0f, std::fmin(g_guideY, ph - 1), pw, std::fmin(g_guideY, ph - 1));
+    }
 }
 
 
@@ -15113,6 +15169,7 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (hit != g_sel) Select(hit);
             SIZE p = PanelSize();
             g_drag = true;
+            g_guideX = g_guideY = -1;
             g_dx = x - g_items[hit].x * p.cx;
             g_dy = y - g_items[hit].y * p.cy;
             SetCapture(h);
@@ -15127,6 +15184,8 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 Sel()->x = Clampd((x - g_dx) / p.cx, 0, 1);
                 Sel()->y = Clampd((y - g_dy) / p.cy, 0, 1);
                 Sel()->moved = true;
+                g_guideX = g_guideY = -1;
+                if (w & MK_SHIFT) SnapDrag(*Sel());
                 UpdateHint();
                 Repaint();
             }
@@ -15153,6 +15212,7 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             } else if (g_drag) {
                 g_drag = false;
                 ReleaseCapture();
+                Repaint();
                 AutoSave();
             }
             return 0;
@@ -15343,6 +15403,7 @@ DWORD WINAPI ThreadProc(LPVOID) {
     HDC dc = GetDC(nullptr);
     g_dpi = GetDeviceCaps(dc, LOGPIXELSX) / 96.0;
     ReleaseDC(nullptr, dc);
+    g_screenDpi = g_dpi;
     const RECT fit = WorkArea();
     g_dpi = std::min({g_dpi, (fit.right - fit.left - 30) / 1100.0, (fit.bottom - fit.top - 50) / 680.0});
     g_font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
