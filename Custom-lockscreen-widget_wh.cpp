@@ -2,7 +2,7 @@
 // @id              custom-lockscreen-widget
 // @name            Custom Lock Screen Widget
 // @description     Replace the lock screen's widget area with your own text, images and looping videos (one or many), placed wherever you like.
-// @version         1.3.0
+// @version         1.4.0
 // @author          ItzMeShadow999
 // @license         GPL-3.0-only
 // @github          https://github.com/ItzMeShadow999
@@ -10570,6 +10570,59 @@ void ImportConfig() {
 
 void Status(const std::wstring& s) { SetWindowTextW(g_status, s.c_str()); }
 
+// copies.txt lists the media the editor copied into the content folder itself.
+// Only those are ever removed automatically; files you put there stay.
+std::wstring CopiesFile() { return ContentDir() + L"copies.txt"; }
+
+void RememberCopy(const std::wstring& name) {
+    std::wstring err;
+    const std::wstring text = ReadTextFileUtf8(CopiesFile(), err);
+    WriteUtf8(CopiesFile(), text + name + L"\r\n");
+}
+
+// Call only when undo history is empty or about to be thrown away.
+void CleanCopies() {
+    std::wstring err;
+    const std::wstring layout = ReadTextFileUtf8(CfgFile(), err);
+    if (!err.empty()) return;  // no readable layout, so nothing is known to be unused
+
+    std::vector<std::wstring> used;
+    for (auto& e : ReadEntries(layout)) {
+        for (auto& kv : e) if (kv.first == L"file") used.push_back(kv.second);
+    }
+    for (auto& it : g_items) used.push_back(it.file);
+
+    // Widgets in the root folder can show a picture with Tag="file:name".
+    std::wstring widgets;
+    for (PCWSTR pattern : {L"*.wid", L"*.xaml"}) {
+        WIN32_FIND_DATAW fd;
+        HANDLE find = FindFirstFileW((ContentDir() + pattern).c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE) continue;
+        do {
+            std::wstring e;
+            widgets += ReadTextFileUtf8(ContentDir() + fd.cFileName, e);
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+
+    std::wstring list = ReadTextFileUtf8(CopiesFile(), err), keep;
+    if (!err.empty()) return;
+    for (auto& name : Lines(list)) {
+        if (name.empty() || name.find(L"..") != std::wstring::npos || name.find(L':') != std::wstring::npos) continue;
+        const bool needed = std::any_of(used.begin(), used.end(), [&](const std::wstring& u) {
+            return !_wcsicmp(u.c_str(), name.c_str());
+        }) || widgets.find(L"file:" + name) != std::wstring::npos;
+        const std::wstring path = ContentDir() + name;
+        if (needed || (!DeleteFileW(path.c_str()) && PathFileExistsW(path.c_str()))) {
+            keep += name + L"\r\n";  // still in use, or locked: try again next time
+            continue;
+        }
+        const size_t slash = name.find(L'/');
+        if (slash != std::wstring::npos) RemoveDirectoryW((ContentDir() + name.substr(0, slash)).c_str());
+    }
+    WriteUtf8(CopiesFile(), keep);
+}
+
 std::wstring SerializeItem(const Item& it) {
     std::wstring s;
     auto line = [&](const std::wstring& k, const std::wstring& v) { s += k + L"=" + v + L"\r\n"; };
@@ -12153,7 +12206,7 @@ void PaintPreview(Graphics& g) {
         }
     }
     if (!clockDrawn) drawClock();
-    if (g_drag || g_resizing) {
+    if (g_drag) {
         Pen guide(Color(230, 255, 90, 160), 1.0f);
         if (g_guideX >= 0) g.DrawLine(&guide, std::fmin(g_guideX, pw - 1), 0.0f, std::fmin(g_guideX, pw - 1), ph);
         if (g_guideY >= 0) g.DrawLine(&guide, 0.0f, std::fmin(g_guideY, ph - 1), pw, std::fmin(g_guideY, ph - 1));
@@ -12174,7 +12227,7 @@ void UpdateHint() {
     if (it) {
         auto pc = [](double v) { return std::to_wstring(std::lround(v * 100)) + L"%"; };
         s = L"X " + pc(it->x) + L"  Y " + pc(it->y) + L"  Size " + pc(it->w) + L" x " + pc(it->h) + L"  Rot " +
-            std::to_wstring(std::lround(it->rot)) + L" deg  |  drag = move, Shift = snap, wheel = resize, Ctrl+wheel = rotate";
+            std::to_wstring(std::lround(it->rot)) + L" deg  |  drag = move, wheel = resize, Ctrl+wheel = rotate";
     }
     SetWindowTextW(g_hint, s.c_str());
 }
@@ -12666,10 +12719,12 @@ void AddMedia() {
         if (_wcsicmp(src.c_str(), dest.c_str())) {
             Status(L"Copying " + name + L" ...");
             UpdateWindow(g_status);
+            const bool existed = PathFileExistsW(dest.c_str()) != FALSE;
             if (!CopyFileW(src.c_str(), dest.c_str(), FALSE)) {
                 Status(L"Could not copy the file (error " + std::to_wstring(GetLastError()) + L").");
                 continue;
             }
+            if (!existed) RememberCopy(name);
         }
         Item it = NewItem(KindFromFile(name), name, L"");
         double off = ((int)(g_items.size() % 5) - 2) * 0.06;
@@ -13702,7 +13757,10 @@ void ImportLayout() {
         bool ok = added < 50 && (!file.empty() || hasText);
         if (ok && !file.empty()) {
             ok = PlainName(file) && PathFileExistsW((folder + file).c_str());
-            if (ok) for (auto& kv : e) if (kv.first == L"file") kv.second = layout + L"/" + file;
+            if (ok) {
+                for (auto& kv : e) if (kv.first == L"file") kv.second = layout + L"/" + file;
+                RememberCopy(layout + L"/" + file);
+            }
         }
         if (ok && !custom.empty()) {
             auto done = std::find_if(installed.begin(), installed.end(), [&](auto& p) { return p.first == custom; });
@@ -13745,6 +13803,12 @@ void ImportLayout() {
             SyncScripts();
         }
     }
+    const std::wstring prefix = layout + L"/";
+    const bool folderUsed = std::any_of(g_items.begin(), g_items.end(), [&](const Item& i) {
+        return !_wcsnicmp(i.file.c_str(), prefix.c_str(), prefix.size()) ||
+               i.text.find(L"{xaml}" + prefix) != std::wstring::npos;
+    });
+    if (!folderUsed) DeleteTree(ContentDir() + layout);
     Status(L"Imported " + std::to_wstring(added) + L" widget(s) and " + std::to_wstring(addedParts) + L" lock screen part(s) into " + layout +
            (skipped ? L", skipped " + std::to_wstring(skipped) + L" (missing file or not a widget)." : std::wstring(L".")));
 }
@@ -13882,8 +13946,8 @@ void SavedMenu(HMENU menu, UINT position) {
 }
 
 void DeleteSaved(const std::wstring& name) {
-    if (MessageBoxW(g_form, (L"Permanently delete " + name + L"? This removes its files and every copy of "
-                             L"it on the lock screen. It cannot be undone.").c_str(),
+    if (MessageBoxW(g_form, (L"Permanently delete " + name + L"? This removes its files, the pictures in its folder "
+                             L"and every copy of it on the lock screen. It cannot be undone.").c_str(),
                     L"Delete widget", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
     StopScript(name);
     if (!DeleteFileW((ContentDir() + name).c_str())) {
@@ -13896,11 +13960,26 @@ void DeleteSaved(const std::wstring& name) {
     DeleteFileW((ContentDir() + custom::DataName(name)).c_str());
     DeleteFileW((ContentDir() + custom::SettingsName(name)).c_str());
     const size_t slash = name.find(L'/');
-    if (slash != std::wstring::npos) RemoveDirectoryW((ContentDir() + name.substr(0, slash)).c_str());
 
     const std::wstring text = L"{xaml}" + name;
     for (size_t i = g_items.size(); i-- > 0;) {
         if (!_wcsicmp(g_items[i].text.c_str(), text.c_str())) g_items.erase(g_items.begin() + i);
+    }
+
+    if (slash != std::wstring::npos && PlainName(name.substr(0, slash))) {
+        const std::wstring folder = ContentDir() + name.substr(0, slash), prefix = name.substr(0, slash + 1);
+        bool shared = std::any_of(g_items.begin(), g_items.end(), [&](const Item& i) {
+            return !_wcsnicmp(i.file.c_str(), prefix.c_str(), prefix.size()) ||
+                   i.text.find(L"{xaml}" + prefix) != std::wstring::npos;
+        });
+        for (PCWSTR pattern : {L"\\*.wid", L"\\*.xaml"}) {
+            WIN32_FIND_DATAW fd;
+            HANDLE find = FindFirstFileW((folder + pattern).c_str(), &fd);
+            if (find == INVALID_HANDLE_VALUE) continue;
+            shared = true;
+            FindClose(find);
+        }
+        if (!shared) DeleteTree(folder);
     }
     g_sel = -1;
     Changed();
@@ -15360,6 +15439,7 @@ LRESULT CALLBACK FormProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_form = nullptr;
             g_sliding = false;
             g_resizing = false;
+            CleanCopies();
             g_items.clear();
             g_history.clear();
             g_histPos = 0;
@@ -15648,6 +15728,7 @@ void OpenEditor() {
     g_partsRead = {};
     LoadLockParts();
     ImportConfig();
+    CleanCopies();
     LoadTheme();
     g_form = CreateWindowExW(WS_EX_COMPOSITED, kFormClass, L"Place Lock Screen Widgets",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
