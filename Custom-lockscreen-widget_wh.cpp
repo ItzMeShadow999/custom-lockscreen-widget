@@ -2,7 +2,7 @@
 // @id              custom-lockscreen-widget
 // @name            Custom Lock Screen Widget
 // @description     Replace the lock screen's widget area with your own text, images and looping videos (one or many), placed wherever you like.
-// @version         1.2.0
+// @version         1.2.1
 // @author          ItzMeShadow999
 // @license         GPL-3.0-only
 // @github          https://github.com/ItzMeShadow999
@@ -53,6 +53,8 @@ appears. Parts drawn by the sign-in process, such as the PIN box on some PCs,
 cannot be changed.
 
 ## In the editor
+- The preview shows Windows' own parts where your last lock screen had them. Lock
+  once after installing and wait a few seconds, so the mod can measure them.
 - **Clock settings:** clock style, time format, colors and fonts.
 - **Text color, Opacity, This widget:** options for the selected widget.
 - **Send backward / Bring forward:** layer order.
@@ -189,6 +191,7 @@ Animating `Width` or `Height` needs `EnableDependentAnimation="True"`.
 #include <complex>
 #undef GetCurrentTime
 #include <shcore.h>
+#include <shellscalingapi.h>
 #include <shlwapi.h>
 #include <windhawk_api.h>
 #include <windhawk_utils.h>
@@ -222,6 +225,7 @@ Animating `Width` or `Height` needs `EnableDependentAnimation="True"`.
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.UserProfile.h>
 #include <winrt/Windows.Media.Control.h>
@@ -741,6 +745,7 @@ struct ElementSpec {
     bool move = false;
     double x = 0.5;
     double y = 0.5;
+    double shiftX = 0;  // DIP
     int opacity = 100;
 };
 
@@ -748,6 +753,7 @@ struct AppliedElement {
     wux::FrameworkElement el{nullptr};
     wux::Visibility vis = wux::Visibility::Visible;
     wuxm::Transform tr{nullptr};
+    double dx = 0, dy = 0;  // how far this mod has moved it
     bool hard = false;
     double opacity = 1.0;
     bool hitTest = true;
@@ -1080,8 +1086,8 @@ void ParseWidgetsFile(const std::wstring& text, std::vector<WidgetSpec>& out,
                     ElementSpec net = curEl, bat = curEl;
                     net.match = L"@network";
                     bat.match = L"@battery";
-                    net.x = curEl.x - 0.029;
-                    bat.x = curEl.x + 0.0125;
+                    net.shiftX = -44.5;
+                    bat.shiftX = 19.2;
                     outEl.push_back(net);
                     outEl.push_back(bat);
                 } else {
@@ -1172,6 +1178,38 @@ void ParseWidgetsFile(const std::wstring& text, std::vector<WidgetSpec>& out,
         }
     }
     flush();
+}
+
+// Where the lock screen really had Windows' own parts. LockApp measures them and may only write to its
+// own package folder; the editor runs as the same user and reads the file from there.
+constexpr PCWSTR kPartsFile = L"\\lockwidget-parts.txt";
+const PCWSTR kMeasuredParts[] = {L"@clock", L"@date", L"add widgets", L"@media", L"@network", L"@battery",
+                                 L"@status", L"@pin"};
+using PartBox = std::array<int, 5>;  // center x, center y, width, height, font size (0: not a text), all in DIP
+
+struct LockParts {
+    int screenW = 0, screenH = 0;  // DIP
+    std::map<std::wstring, PartBox> boxes;
+};
+
+bool ReadLockParts(const std::wstring& path, LockParts& out) {
+    std::wstring error;
+    const std::wstring text = ReadTextFileUtf8(path, error);
+    LockParts next;
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = std::min(text.find(L'\n', start), text.size());
+        const std::wstring line = text.substr(start, end - start);
+        start = end + 1;
+        const size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        PartBox box{};
+        const int count = swscanf(line.c_str() + eq + 1, L"%d,%d,%d,%d,%d", &box[0], &box[1], &box[2], &box[3], &box[4]);
+        if (line.substr(0, eq) == L"screen" && count == 2) next.screenW = box[0], next.screenH = box[1];
+        else if (count >= 4 && box[2] > 0 && box[3] > 0) next.boxes[line.substr(0, eq)] = box;
+    }
+    if (!error.empty() || next.screenW < 1 || next.screenH < 1) return false;
+    out = std::move(next);
+    return true;
 }
 
 bool ReadLegacyPosition(const std::wstring& path, PositionOverride& out) {
@@ -9098,7 +9136,7 @@ void ApplyToTargets(const std::vector<wux::FrameworkElement>& targets, const Ele
     if (r < l || b < t) return;
 
     double gw = r - l, gh = b - t;
-    double cx = spec.x * m.winW, cy = spec.y * m.winH;
+    double cx = spec.x * m.winW + spec.shiftX, cy = spec.y * m.winH;
     if (gw < m.winW) cx = std::min(std::max(cx, gw / 2), m.winW - gw / 2);
     if (gh < m.winH) cy = std::min(std::max(cy, gh / 2), m.winH - gh / 2);
     double dx = cx - (l + r) / 2;
@@ -9112,6 +9150,8 @@ void ApplyToTargets(const std::vector<wux::FrameworkElement>& targets, const Ele
     }
 
     for (auto& el : list) {
+        FindApplied(el)->dx = dx;
+        FindApplied(el)->dy = dy;
         LiftClips(el);
         wuxm::TranslateTransform shift;
         shift.X(dx);
@@ -9148,7 +9188,7 @@ bool MirrorTargets(const ScanResult& scan, const std::vector<wux::FrameworkEleme
         if (r < l || b < t) return false;
 
         double gw = r - l, gh = b - t;
-        double cx = spec.x * m.winW, cy = spec.y * m.winH;
+        double cx = spec.x * m.winW + spec.shiftX, cy = spec.y * m.winH;
         if (gw < m.winW) cx = std::min(std::max(cx, gw / 2), m.winW - gw / 2);
         if (gh < m.winH) cy = std::min(std::max(cy, gh / 2), m.winH - gh / 2);
         double dx = cx - (l + r) / 2;
@@ -9543,56 +9583,54 @@ void LogTopCenter(const ScanResult& scan, const wux::UIElement& content, const M
     for (size_t i = 0; i < rows.size() && i < 12; i++) DiagLog(L"%s", rows[i].c_str());
 }
 
+std::vector<wux::FrameworkElement> FindTargets(const std::wstring& match, const ScanResult& scan,
+                                               const wux::UIElement& content, const Metrics& m) {
+    std::vector<wux::FrameworkElement> targets;
+    if (match == L"@clock" || match == L"@date") {
+        bool seenClock = false;
+        for (auto& el : scan.all) {
+            auto tb = el.try_as<wuxc::TextBlock>();
+            if (!tb || tb.Text().empty()) continue;
+            if (tb.Visibility() != wux::Visibility::Visible && !IsApplied(tb)) continue;
+            double size = tb.FontSize();
+            if (!seenClock && size >= 40) {
+                seenClock = true;
+                if (match == L"@clock") {
+                    targets.push_back(tb);
+                    break;
+                }
+            } else if (seenClock && size >= 16 && size < 40) {
+                targets.push_back(tb);
+                break;
+            }
+        }
+    } else if (match == L"@battery" || match == L"@network" || match == L"@status") {
+        FindStatusTargets(scan, content, m, match, targets);
+    } else if (match == L"@pin") {
+        FindPinTargets(scan, content, m, targets);
+    } else if (match == L"@media") {
+        FindMediaTargets(scan, content, m, targets);
+    } else {
+        for (auto& el : scan.all) {
+            if (_wcsicmp(el.Name().c_str(), match.c_str()) == 0) {
+                targets.push_back(el);
+            } else if (auto tb = el.try_as<wuxc::TextBlock>()) {
+                if (ContainsNoCase(tb.Text().c_str(), match)) {
+                    targets.push_back(ClimbToButton(tb));
+                }
+            }
+        }
+    }
+    return targets;
+}
+
 void ApplyElementSpecs(const ScanResult& scan, const wux::Window& window,
                        const wux::UIElement& content) {
     if (g_elemSpecs.empty()) return;
     Metrics m = GetMetrics(window);
 
-    std::vector<wuxc::TextBlock> texts;
-    for (auto& el : scan.all) {
-        if (auto tb = el.try_as<wuxc::TextBlock>()) {
-            if (!tb.Text().empty() &&
-                (tb.Visibility() == wux::Visibility::Visible || IsApplied(tb))) {
-                texts.push_back(tb);
-            }
-        }
-    }
-
     for (auto& spec : g_elemSpecs) {
-        std::vector<wux::FrameworkElement> targets;
-        if (spec.match == L"@clock" || spec.match == L"@date") {
-            bool seenClock = false;
-            for (auto& tb : texts) {
-                double size = tb.FontSize();
-                if (!seenClock && size >= 40) {
-                    seenClock = true;
-                    if (spec.match == L"@clock") {
-                        targets.push_back(tb);
-                        break;
-                    }
-                } else if (seenClock && size >= 16 && size < 40) {
-                    targets.push_back(tb);
-                    break;
-                }
-            }
-        } else if (spec.match == L"@battery" || spec.match == L"@network" ||
-                   spec.match == L"@status") {
-            FindStatusTargets(scan, content, m, spec.match, targets);
-        } else if (spec.match == L"@pin") {
-            FindPinTargets(scan, content, m, targets);
-        } else if (spec.match == L"@media") {
-            FindMediaTargets(scan, content, m, targets);
-        } else {
-            for (auto& el : scan.all) {
-                if (_wcsicmp(el.Name().c_str(), spec.match.c_str()) == 0) {
-                    targets.push_back(el);
-                } else if (auto tb = el.try_as<wuxc::TextBlock>()) {
-                    if (ContainsNoCase(tb.Text().c_str(), spec.match)) {
-                        targets.push_back(ClimbToButton(tb));
-                    }
-                }
-            }
-        }
+        const auto targets = FindTargets(spec.match, scan, content, m);
         try {
             bool statusKind = spec.match == L"@battery" || spec.match == L"@network" ||
                               spec.match == L"@status";
@@ -9604,6 +9642,75 @@ void ApplyElementSpecs(const ScanResult& scan, const wux::Window& window,
         } catch (...) {
         }
     }
+}
+
+namespace ed { bool WriteUtf8(const std::wstring& path, const std::wstring& text); }
+
+// Tells the editor how big Windows' own parts are and where they were before this mod moved them.
+void MeasureParts(const ScanResult& scan, const wux::UIElement& content, const Metrics& m) {
+    static std::wstring path;
+    static bool failed = false;
+    static LockParts saved;
+    static std::map<std::wstring, PartBox> last;
+    if (failed || m.winW < 1 || m.winH < 1) return;
+    if (path.empty()) {
+        try {
+            path = winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
+            path += kPartsFile;
+        } catch (winrt::hresult_error const& e) {
+            failed = true;
+            DiagLog(L"Cannot tell the editor where the parts are (0x%08X)", (uint32_t)e.code());
+            return;
+        }
+        ReadLockParts(path, saved);
+    }
+
+    std::map<std::wstring, PartBox> seen;
+    for (PCWSTR key : kMeasuredParts) {
+        double l = 1e9, t = 1e9, r = -1e9, b = -1e9, font = 0;
+        bool hidden = false;
+        for (auto& el : FindTargets(key, scan, content, m)) {
+            const double w = el.ActualWidth(), h = el.ActualHeight();
+            if (w < 1 || h < 1) continue;
+            const AppliedElement* ours = FindApplied(el);
+            if (ours && ours->hard) hidden = true;
+            const auto o = el.TransformToVisual(content).TransformPoint(wf::Point{0, 0});
+            const double x = o.X - (ours ? ours->dx : 0), y = o.Y - (ours ? ours->dy : 0);
+            l = std::min(l, x);
+            t = std::min(t, y);
+            r = std::max(r, x + w);
+            b = std::max(b, y + h);
+            if (auto tb = el.try_as<wuxc::TextBlock>()) font = tb.FontSize();
+        }
+        if (hidden || r < l || b < t) continue;
+        if (l < -1 || t < -1 || r > m.winW + 1 || b > m.winH + 1) {
+            if (key == kMeasuredParts[0]) return;  // the clock is outside: the lock screen is sliding away
+            continue;
+        }
+        if (r - l > m.winW / 2 || b - t > m.winH / 4) continue;  // a container, not the part itself
+        seen[key] = {(int)std::lround((l + r) / 2), (int)std::lround((t + b) / 2), (int)std::lround(r - l),
+                     (int)std::lround(b - t), (int)std::lround(font)};
+    }
+
+    const int screenW = (int)std::lround(m.winW), screenH = (int)std::lround(m.winH);
+    bool changed = false;
+    if (saved.screenW != screenW || saved.screenH != screenH) {
+        saved = {screenW, screenH, {}};
+        last.clear();
+    }
+    for (auto& [key, box] : seen) {
+        const auto before = last.find(key);
+        if (before == last.end() || before->second != box) continue;  // wait until it stands still
+        if (std::exchange(saved.boxes[key], box) != box) changed = true;
+    }
+    last = std::move(seen);
+    if (!changed) return;
+    std::wstring text = L"screen=" + std::to_wstring(screenW) + L"," + std::to_wstring(screenH) + L"\n";
+    for (auto& [key, box] : saved.boxes) {
+        text += key + L"=" + std::to_wstring(box[0]) + L"," + std::to_wstring(box[1]) + L"," +
+                std::to_wstring(box[2]) + L"," + std::to_wstring(box[3]) + L"," + std::to_wstring(box[4]) + L"\n";
+    }
+    if (!ed::WriteUtf8(path, text)) DiagLog(L"Cannot write %s (error %u)", path.c_str(), GetLastError());
 }
 
 void RemoveKitClock();
@@ -9907,6 +10014,10 @@ void AttachAndRefreshImpl() {
     }
 
     try {
+        MeasureParts(scan, content, GetMetrics(currentWindow));
+    } catch (...) {
+    }
+    try {
         ApplyElementSpecs(scan, currentWindow, content);
     } catch (...) {
     }
@@ -10130,6 +10241,7 @@ const Choice kChoices[] = {
     {L"Wi-Fi / network icon", L"@network"},
     {L"Battery (icon + %)", L"@battery"},
     {L"Wi-Fi + battery together", L"@status"},
+    {L"\"Enter your PIN\" prompt", L"@pin"},
 };
 
 enum {
@@ -10160,9 +10272,13 @@ UINT g_taskbarCreated;
 double g_dpi = 1.0, g_screenDpi = 1.0;  // g_dpi shrinks to fit the editor; this one does not
 std::vector<Item> g_items;
 std::vector<RECT> g_screens;
+std::vector<double> g_scales;  // Windows display scale of each of them
 int g_sel = -1;
 bool g_drag = false, g_loading = false, g_resizing = false;
-double g_dx = 0, g_dy = 0, g_clockTop = 0.146, g_clockSize = 0.113;
+double g_dx = 0, g_dy = 0;
+constexpr double kPresetW = 1536, kPresetH = 864;  // DIP of the 1920 x 1080 screen at 125% the presets come from
+double g_dipW = kPresetW, g_dipH = kPresetH;       // the chosen screen in DIP, the unit the lock screen is laid out in
+double g_clockTop = 0.14, g_clockSize = 96 / kPresetH;  // of kPresetH
 
 int S(double v) { return (int)std::lround(v * g_dpi); }
 double Clampd(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -10222,10 +10338,8 @@ std::wstring ClockFile() {
 
 void LoadClock() {
     std::wstring err, text = ReadTextFileUtf8(ClockFile(), err);
-    size_t t = text.find(L"top="), s = text.find(L"size=");
     g_free = text.find(L"free=1") != std::wstring::npos;
-    if (t != std::wstring::npos) g_clockTop = ParseFraction(text.substr(t + 4, text.find(L'\n', t) - t - 4));
-    if (s != std::wstring::npos) g_clockSize = ParseFraction(text.substr(s + 5, text.find(L'\n', s) - s - 5));
+
 }
 
 void SaveClock() {
@@ -10296,18 +10410,38 @@ Item NewItem(Kind kind, const std::wstring& file, const std::wstring& text) {
     return it;
 }
 
+LockParts g_parts;
+FILETIME g_partsRead{};
+
 void ElementPreset(Item& it) {
     std::wstring k = Lower(it.match);
     double p[4] = {0.5, 0.5, 0.12, 0.05};
     auto set = [&](double a, double b, double c, double d) { p[0] = a; p[1] = b; p[2] = c; p[3] = d; };
-    if (k == L"add widgets") set(0.5, 0.865, 0.09, 0.045);
-    else if (k == L"@media") set(0.5, 0.945, 0.20, 0.07);
-    else if (k == L"@network") set(0.9185, 0.9665, 0.016, 0.030);
+    if (k == L"add widgets") set(0.5, 0.865, 125 / kPresetW, 32 / kPresetH);
+    else if (k == L"@media") set(0.5, 0.945, 298 / kPresetW, 63 / kPresetH);
+    else if (k == L"@network") set(0.9185, 0.9665, 0.012, 0.030);
     else if (k == L"@battery") set(0.9600, 0.9670, 0.044, 0.026);
     else if (k == L"@status") set(0.9475, 0.9665, 0.070, 0.030);
-    else if (k == L"@clock") set(0.5, g_clockTop + 0.62 * g_clockSize, 0.30, g_clockSize * 1.15);
-    else if (k == L"@date") set(0.5, g_clockTop + 1.34 * g_clockSize, 0.131, g_clockSize * 0.28);
-    it.x = p[0]; it.y = p[1]; it.w = p[2]; it.h = p[3];
+    else if (k == L"@clock") set(0.5, g_clockTop + 0.62 * g_clockSize, 0.14, g_clockSize * 1.33);
+    else if (k == L"@date") set(0.5, g_clockTop + 1.39 * g_clockSize, 0.14, g_clockSize * 0.28);
+    else if (k == L"@pin") set(0.5, 0.083, 0.08, 0.075);
+
+    // These are shares of the preset screen. Windows sizes the parts in DIP and hangs them on an edge, so on
+    // any other screen they keep their DIP size and distance, not their share.
+    double fromW = kPresetW, fromH = kPresetH;
+    if (const auto real = g_parts.boxes.find(k); real != g_parts.boxes.end()) {
+        fromW = g_parts.screenW;
+        fromH = g_parts.screenH;
+        for (int i = 0; i < 4; i++) p[i] = real->second[i] / (i % 2 ? fromH : fromW);
+    }
+    auto place = [](double at, double from, double to) {
+        const double dip = at * from;
+        return (at < 0.45 ? dip : at > 0.55 ? to - (from - dip) : to / 2 + dip - from / 2) / to;
+    };
+    it.x = place(p[0], fromW, g_dipW);
+    it.y = place(p[1], fromH, g_dipH);
+    it.w = p[2] * fromW / g_dipW;
+    it.h = p[3] * fromH / g_dipH;
 }
 
 Item NewElement(const std::wstring& match) {
@@ -10316,6 +10450,17 @@ Item NewElement(const std::wstring& match) {
     it.match = match;
     ElementPreset(it);
     return it;
+}
+
+// Puts Windows' own parts where the chosen screen has them. Moved ones stay and only get their size.
+void RefreshParts() {
+    for (auto& it : g_items) {
+        if (it.kind != kElement) continue;
+        const Item real = NewElement(it.match);
+        it.w = real.w;
+        it.h = real.h;
+        if (!it.moved) it.x = real.x, it.y = real.y;
+    }
 }
 
 using Entry = std::vector<std::pair<std::wstring, std::wstring>>;
@@ -10652,26 +10797,116 @@ void Tri(Graphics& g, Brush& b, float cx, float cy, float w, float hh, bool righ
     g.FillPolygon(&b, pts, 3);
 }
 
+std::wstring NowTimeText() {
+    WCHAR b[64] = L"";
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS | TIME_NOTIMEMARKER, nullptr, nullptr, b, 64);
+    return b;
+}
+
+std::wstring TodayText() {
+    WCHAR b[128] = L"";
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"dddd, MMMM d", b, 128, nullptr);
+    return b;
+}
+
+// One line of a lock screen part. The middle of its capitals sits at y, whatever the font's own line height.
+void PartText(Graphics& g, const std::wstring& s, float x, float y, float em, bool semibold, bool center) {
+    FontFamily display(L"Segoe UI Variable Display Semib"), plain(semibold ? L"Segoe UI Semibold" : L"Segoe UI");
+    const FontFamily& family = semibold && em > 30 && display.IsAvailable() ? display : plain;
+    const StringFormat* tight = StringFormat::GenericTypographic();
+    GraphicsPath capital, path;
+    RectF c, b;
+    capital.AddString(L"H", -1, &family, FontStyleRegular, em, PointF(0, 0), tight);
+    capital.GetBounds(&c);
+    path.AddString(s.c_str(), -1, &family, FontStyleRegular, em, PointF(0, 0), tight);
+    path.GetBounds(&b);
+    Matrix move;
+    move.Translate(x - b.X - (center ? b.Width / 2 : 0), y - c.Y - c.Height / 2);
+    path.Transform(&move);
+    SolidBrush white(Color::White);
+    g.FillPath(&white, &path);
+}
+
+// Sizes and distances below are in DIP, read off a real Windows 11 lock screen.
+bool PartArt(Graphics& g, const std::wstring& k, RectF r, float ph) {
+    const float dip = (float)(ph / g_dipH), midX = r.X + r.Width / 2, midY = r.Y + r.Height / 2;
+    const auto real = g_parts.boxes.find(k);
+    const int font = real != g_parts.boxes.end() ? real->second[4] : 0;
+    SolidBrush white(Color::White);
+    if (k == L"@clock" || k == L"@date") {
+        const bool clock = k == L"@clock";
+        const float em = (float)(font ? font : clock ? g_clockSize * kPresetH : 20) * dip;
+        // Windows shows these two texts a little above the middle of the box that it reports for them.
+        PartText(g, clock ? NowTimeText() : TodayText(), midX, midY - 5.5f * dip, em, true, true);
+    } else if (k == L"add widgets") {
+        const float u = r.Height / 32, x = r.X + 19.5f * u, y = midY - u;
+        GraphicsPath path;
+        RoundPath(path, r, 4 * u);
+        SolidBrush fill(Color(255, 44, 44, 44));
+        g.FillPath(&fill, &path);
+        Pen pen(Color::White, std::fmax(1.0f, u));
+        g.DrawLine(&pen, x - 6.8f * u, y, x + 6.8f * u, y);
+        g.DrawLine(&pen, x, y - 6.8f * u, x, y + 6.8f * u);
+        PartText(g, L"Add widgets", r.X + 36 * u, midY, 14 * u, false, false);
+    } else if (k == L"@media") {
+        const float u = r.Height / 63, right = r.X + r.Width, y = midY + u;
+        GraphicsPath path;
+        RoundPath(path, r, 8 * u);
+        SolidBrush fill(Color(255, 36, 36, 36));
+        g.FillPath(&fill, &path);
+        const RectF art(r.X + 7.3f * u, r.Y + 10 * u, 44 * u, 44 * u);
+        LinearGradientBrush cover(art, Color(255, 120, 200, 240), Color(255, 40, 110, 190), 45.0f);
+        g.FillRectangle(&cover, art);
+        PartText(g, L"Step On Me", r.X + 58.7f * u, r.Y + 25 * u, 14 * u, true, false);
+        PartText(g, L"The Cardigans", r.X + 59.7f * u, r.Y + 41.2f * u, 12 * u, false, false);
+        for (const float side : {-4.0f, 4.0f}) {
+            Tri(g, white, right - (78.4f + side) * u, y, 8 * u, 6.6f * u, false);
+            Tri(g, white, right - (14.8f + side) * u, y, 8 * u, 6.6f * u, true);
+            g.FillRectangle(&white, right - (47.2f + side * 1.4f + 3.2f) * u, y - 9.2f * u, 6.4f * u, 18.4f * u);
+        }
+    } else if (k == L"@battery") {
+        BatteryIcon(g, RectF(r.X, r.Y, 22.4f * dip, r.Height));
+        const std::wstring percent = builtin::Value(L"battery").value_or(L"");
+        PartText(g, (percent.empty() ? L"100" : percent) + L"%", r.X + 26 * dip, midY, 18 * dip, false, false);
+    } else if (k == L"@status") {
+        WifiIcon(g, RectF(r.X, r.Y, 18.4f * dip, r.Height));
+        PartArt(g, L"@battery", RectF(r.X + 38.4f * dip, r.Y, r.Width - 38.4f * dip, r.Height), ph);
+    } else {
+        return false;
+    }
+    return true;
+}
+
 bool ElementArt(Graphics& g, const std::wstring& match, RectF r, bool mini, float ph) {
     std::wstring k = Lower(match);
+    if (!mini && PartArt(g, k, r, ph)) return true;
     float h = r.Height;
     Color white(255, 255, 255, 255);
     SolidBrush wb(white);
     if (k == L"@clock") {
-        float px = mini ? h * 0.62f : std::fmax(6.0f, (float)g_clockSize * ph);
-        Str(g, mini ? L"12" : L"12:34", r, px, Color(235, 255, 255, 255), FontStyleRegular, true, L"Segoe UI Light");
+        Str(g, L"12", r, h * 0.62f, white, FontStyleRegular, true, L"Segoe UI Semibold");
     } else if (k == L"@date") {
-        Str(g, mini ? L"Mon" : L"Monday, December 21", r, mini ? h * 0.5f : std::fmax(6.0f, h * 0.8f), white, FontStyleBold);
+        Str(g, L"Mon", r, h * 0.5f, white, FontStyleBold);
+    } else if (k == L"@pin") {
+        const float dot = h * 0.04f, gap = h * 0.11f, cx = r.X + r.Width / 2;
+        for (int row = 0; row < 4; row++) {
+            for (int col = -1; col <= 1; col++) {
+                if (row == 3 && col) continue;
+                g.FillEllipse(&wb, cx + col * gap - dot, r.Y + row * gap, dot * 2, dot * 2);
+            }
+        }
+        Str(g, mini ? L"" : L"Enter your PIN", RectF(r.X - r.Width, r.Y + h * 0.65f, r.Width * 3, h * 0.35f),
+            std::fmax(5.0f, h * 0.22f), white, FontStyleBold);
     } else if (k == L"add widgets") {
         GraphicsPath path;
         RoundPath(path, r, h * 0.25f);
-        SolidBrush fill(Color(235, 44, 112, 210));
+        SolidBrush fill(Color(225, 44, 44, 44));
         g.FillPath(&fill, &path);
-        Str(g, mini ? L"+" : L"+  Add widgets", r, mini ? h * 0.9f : std::fmax(6.0f, h * 0.42f), white, FontStyleBold);
+        Str(g, L"+", r, h * 0.9f, white, FontStyleBold);
     } else if (k == L"@media") {
         GraphicsPath path;
         RoundPath(path, r, h * 0.18f);
-        SolidBrush fill(Color(215, 28, 58, 150));
+        SolidBrush fill(Color(225, 40, 40, 40));
         g.FillPath(&fill, &path);
         RectF art(r.X + h * 0.12f, r.Y + h * 0.12f, h * 0.76f, h * 0.76f);
         LinearGradientBrush ab(art, Color(255, 120, 200, 240), Color(255, 40, 110, 190), 45.0f);
@@ -10683,21 +10918,10 @@ bool ElementArt(Graphics& g, const std::wstring& match, RectF r, bool mini, floa
         g.FillRectangle(&wb, right - h * 1.15f + s * 0.13f, cy - s * 0.65f, s * 0.32f, s * 1.3f);
         Tri(g, wb, right - h * 0.5f - s * 0.35f, cy, s, s * 0.6f, true);
         Tri(g, wb, right - h * 0.5f + s * 0.35f, cy, s, s * 0.6f, true);
-        if (!mini) {
-            float tx = art.X + art.Width + h * 0.15f;
-            Str(g, L"Step On Me", RectF(tx, r.Y + h * 0.2f, r.Width, h * 0.32f), std::fmax(5.0f, h * 0.22f), white, FontStyleBold, false);
-            Str(g, L"The Cardigans", RectF(tx, r.Y + h * 0.52f, r.Width, h * 0.3f), std::fmax(5.0f, h * 0.17f), Color(255, 220, 220, 220), FontStyleRegular, false);
-        }
     } else if (k == L"@network") {
         WifiIcon(g, r);
     } else if (k == L"@battery") {
-        if (mini) {
-            BatteryIcon(g, r);
-        } else {
-            float iw = std::fmin(h * 1.3f, r.Width * 0.5f);
-            BatteryIcon(g, RectF(r.X, r.Y, iw, h));
-            Str(g, L"86%", RectF(r.X + iw + 2, r.Y, r.Width - iw - 2 + h, h), std::fmax(5.0f, h * 0.5f), white, FontStyleBold);
-        }
+        BatteryIcon(g, r);
     } else if (k == L"@status") {
         ElementArt(g, L"@network", RectF(r.X, r.Y, r.Width * 0.3f, h), mini, ph);
         ElementArt(g, L"@battery", RectF(r.X + r.Width * 0.34f, r.Y, r.Width * 0.66f, h), mini, ph);
@@ -11550,8 +11774,7 @@ SizeF ItemClock(Graphics* g, const std::wstring& shown, float px, PointF c, Colo
 void StyledClock(Graphics& g, float pw, float ph) {
     const auto& s = clockkit::g_settings;
     const std::wstring& style = s.clockStyle;
-    const int screenPx = _wtoi(WindowString(g_numH).c_str());
-    const float k = (float)(ph / ((screenPx > 0 ? screenPx : 1080) / g_screenDpi));
+    const float k = (float)(ph / g_dipH);
     std::wstring kind = L"clearline";
     float scale = 1.55f;
     if (style == L"glassCutout") kind = L"stencil", scale = 1.38f;
@@ -11618,7 +11841,7 @@ void KeepInView() {
         double a = it.rot * 3.14159265358979 / 180, c = fabs(cos(a)), sn = fabs(sin(a));
         double hx = (r.Width * c + r.Height * sn) / 2 / p.cx;
         double hy = (r.Width * sn + r.Height * c) / 2 / p.cy;
-        if (g_free) hx = hy = 0;
+        if (g_free && it.kind != kElement) hx = hy = 0;  // the lock screen never lets Windows' parts leave the screen
         it.x = hx < 0.5 ? Clampd(it.x, hx, 1 - hx) : 0.5;
         it.y = hy < 0.5 ? Clampd(it.y, hy, 1 - hy) : 0.5;
     }
@@ -11680,7 +11903,8 @@ void ReadWall(int w, int h) {
         Graphics g(scaled.get());
         g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
-        if (g.DrawImage(&picture, RectF((w - dw) / 2, (h - dh) / 2, dw, dh)) == Ok) g_wall = scaled;
+        // Of a picture that is too tall, Windows cuts a third of the excess off the top and the rest off the bottom.
+        if (g.DrawImage(&picture, RectF((w - dw) / 2, (h - dh) / 3, dw, dh)) == Ok) g_wall = scaled;
     } catch (winrt::hresult_error const& e) {
         DiagLog(L"Lock screen picture unavailable (0x%08X)", (uint32_t)e.code());
     }
@@ -11724,6 +11948,19 @@ void SnapDrag(Item& it) {
     it.y = Clampd(it.y + SnapAxis(me.Y, me.Height, ys, (float)S(10), g_guideY) / p.cy, 0, 1);
 }
 
+const PCWSTR kStandIns[] = {L"Add widgets", L"@media", L"@status", L"@clock", L"@date", L"@pin"};
+
+bool StandInListed(PCWSTR match) {
+    const std::wstring key = Lower(match);
+    if (ClockKitActive() && (key == L"@clock" || key == L"@date")) return true;
+    for (auto& it : g_items) {
+        if (it.kind != kElement) continue;
+        const std::wstring m = Lower(it.match);
+        if (m == key || (key == L"@status" && (m == L"@network" || m == L"@battery"))) return true;
+    }
+    return false;
+}
+
 void PaintPreview(Graphics& g) {
     KeepInView();
     SIZE p = PanelSize();
@@ -11740,25 +11977,13 @@ void PaintPreview(Graphics& g) {
         g.FillRectangle(&wall, 0.0f, 0.0f, pw, ph);
     }
 
-    // Stand-ins for what Windows itself draws. Display only, never saved.
-    for (PCWSTR match : {L"Add widgets", L"@media", L"@status"}) {
-        const std::wstring key = Lower(match);
-        bool listed = false;
-        for (auto& it : g_items) listed |= it.kind == kElement && Lower(it.match) == key;
-        if (listed) continue;
-        const RectF r = ItemRect(g, NewElement(match));
-        Pen dashed(Color(90, 255, 255, 255));
-        dashed.SetDashStyle(DashStyleDash);
-        g.DrawRectangle(&dashed, r);
-        Str(g, match, r, (float)S(11), Color(150, 255, 255, 255), FontStyleRegular, true);
+    // Stand-ins for what Windows itself draws. Clicking one turns it into a real, movable part.
+    for (PCWSTR match : kStandIns) {
+        if (StandInListed(match)) continue;
+        const Item ghost = NewElement(match);
+        ElementArt(g, ghost.match, ItemRect(g, ghost), false, ph);
     }
 
-    bool hasClock = false, hasDate = false;
-    for (auto& it : g_items) {
-        if (it.kind != kElement) continue;
-        if (Lower(it.match) == L"@clock") hasClock = true;
-        if (Lower(it.match) == L"@date") hasDate = true;
-    }
     bool clockDrawn = false;
     auto drawClock = [&]() {
         clockDrawn = true;
@@ -11766,11 +11991,6 @@ void PaintPreview(Graphics& g) {
             StyledClock(g, pw, ph);
             return;
         }
-        if (g_clockSize <= 0) return;
-        float em = (float)std::fmax(6.0, g_clockSize * ph), top = (float)(g_clockTop * ph);
-        Color c(120, 255, 255, 255);
-        if (!hasClock) Str(g, L"12:34", RectF(0, top, pw, em * 1.3f), em, c, FontStyleRegular, true, L"Segoe UI Light");
-        if (!hasDate) Str(g, L"Sunday, December 20", RectF(0, top + em * 1.2f, pw, em * 0.4f), em * 0.205f, c);
     };
 
     for (int pass = 0; pass < 3; pass++) {
@@ -12399,6 +12619,11 @@ RECT WorkArea() {
 void ApplyLayout() {
     double nw = GetDlgItemInt(g_form, IdNumW, nullptr, FALSE), nh = GetDlgItemInt(g_form, IdNumH, nullptr, FALSE);
     if (nw < 320 || nh < 200) return;
+    const int screen = (int)SendMessageW(g_cmb, CB_GETCURSEL, 0, 0);
+    const double scale = screen >= 0 && screen < (int)g_scales.size() ? g_scales[screen] : g_screenDpi;
+    g_dipW = nw / scale;
+    g_dipH = nh / scale;
+    RefreshParts();
     double aspect = nh / nw;
     int pw = S(616), ph = (int)(pw * aspect);
     if (ph > S(338)) { ph = S(338); pw = (int)(ph / aspect); }
@@ -12436,6 +12661,8 @@ BOOL CALLBACK MonitorProc(HMONITOR m, HDC, LPRECT, LPARAM) {
         r = {0, 0, (LONG)dm.dmPelsWidth, (LONG)dm.dmPelsHeight};
     }
     g_screens.push_back(r);
+    UINT dpi = 0, dpiY = 0;
+    g_scales.push_back(SUCCEEDED(GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &dpi, &dpiY)) && dpi ? dpi / 96.0 : g_screenDpi);
     bool main = mi.dwFlags & MONITORINFOF_PRIMARY;
     std::wstring s = L"Display " + std::to_wstring(g_screens.size()) + L": " + std::to_wstring(r.right - r.left) +
                      L" x " + std::to_wstring(r.bottom - r.top) + (main ? L" (main)" : L"");
@@ -12464,6 +12691,30 @@ HWND Number(int x, int id, int lo) {
     return e;
 }
 
+void ShowClockSliders() {
+    SetPos(g_rCT, std::lround(g_clockTop * 100));
+    SetPos(g_rCS, std::lround(g_clockSize * 100));
+    RowText(g_rCT, std::to_wstring(Pos(g_rCT)) + L"%");
+    RowText(g_rCS, std::to_wstring(Pos(g_rCS)) + L"%");
+}
+
+// True if the lock screen has measured its parts again since the last call.
+bool LoadLockParts() {
+    WCHAR local[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    const std::wstring path =
+        std::wstring(local) + L"\\Packages\\Microsoft.LockApp_cw5n1h2txyewy\\LocalState" + kPartsFile;
+    FILETIME written{};
+    if (!GetFileWriteTime(path, written) || !FileTimeChanged(written, g_partsRead)) return false;
+    g_partsRead = written;
+    if (!ReadLockParts(path, g_parts)) return false;
+    if (const auto clock = g_parts.boxes.find(L"@clock"); clock != g_parts.boxes.end()) {
+        if (clock->second[4]) g_clockSize = clock->second[4] / kPresetH;
+        g_clockTop = clock->second[1] / kPresetH - 0.62 * g_clockSize;
+    }
+    return true;
+}
+
 void StepHistory(int dir) {
     if (g_drag || g_resizing) return;
     if (dir < 0 ? g_histPos == 0 : g_histPos + 1 >= g_history.size()) return;
@@ -12473,10 +12724,8 @@ void StepHistory(int dir) {
     g_sel = snap.sel;
     g_clockTop = snap.clockTop;
     g_clockSize = snap.clockSize;
-    SetPos(g_rCT, std::lround(g_clockTop * 100));
-    SetPos(g_rCS, std::lround(g_clockSize * 100));
-    RowText(g_rCT, std::to_wstring(Pos(g_rCT)) + L"%");
-    RowText(g_rCS, std::to_wstring(Pos(g_rCS)) + L"%");
+    ShowClockSliders();
+    RefreshParts();
     SaveClock();
     Changed();
     UpdateUndoButtons();
@@ -12535,7 +12784,7 @@ void CreateControls() {
         MapWindowPoints(nullptr, g_form, (POINT*)&r, 2);
         SetWindowPos(h, nullptr, r.left, S(492), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     }
-    g_lblNote = text(L"only the shape matters", 26, 522, 214, 20);
+    g_lblNote = text(L"in pixels, as in Windows", 26, 522, 214, 20);
     g_chkFree = Ctl(g_form, L"BUTTON", L"Allow parts off screen", chk, 26, 546, 214, 22, IdFree);
     Check(g_chkFree, g_free);
     g_status = Ctl(g_form, L"STATIC", L"Not saved yet.", SS_NOPREFIX, 26, 570, 214, 52);
@@ -12571,6 +12820,7 @@ void CreateControls() {
     }
 
     g_screens.clear();
+    g_scales.clear();
     EnumDisplayMonitors(nullptr, nullptr, MonitorProc, 0);
     g_loading = false;
     UseScreen((int)SendMessageW(g_cmb, CB_GETCURSEL, 0, 0));
@@ -14955,6 +15205,9 @@ LRESULT CALLBACK FormProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g_clockSize = Pos(g_rCS) / 100.0;
                 RowText(g_rCT, std::to_wstring(Pos(g_rCT)) + L"%");
                 RowText(g_rCS, std::to_wstring(Pos(g_rCS)) + L"%");
+                g_parts.boxes.erase(L"@clock");
+                g_parts.boxes.erase(L"@date");
+                RefreshParts();
                 SaveClock();
                 Record();
                 Repaint();
@@ -15133,6 +15386,10 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 InvalidateRect(h, nullptr, FALSE);
                 return 0;
             }
+            if (!g_drag && !g_resizing && LoadLockParts()) {
+                ShowClockSliders();
+                RefreshParts();
+            }
             RefreshShots();
             for (auto& it : g_items) {
                 if (it.kind == kText && (it.text.rfind(L"{lyrics}", 0) == 0 || it.text.rfind(L"{spotify}", 0) == 0 ||
@@ -15165,7 +15422,19 @@ LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetFocus(h);
             if (StartResize(h, x, y)) return 0;
             int hit = ItemAt(x, y);
-            if (hit < 0) return 0;
+            if (hit < 0) {
+                Graphics g(h);
+                for (PCWSTR match : kStandIns) {
+                    if (StandInListed(match)) continue;
+                    const Item ghost = NewElement(match);
+                    if (!ItemRect(g, ghost).Contains((float)x, (float)y)) continue;
+                    g_items.push_back(ghost);
+                    hit = g_sel = (int)g_items.size() - 1;
+                    Changed();
+                    break;
+                }
+                if (hit < 0) return 0;
+            }
             if (hit != g_sel) Select(hit);
             SIZE p = PanelSize();
             g_drag = true;
@@ -15255,6 +15524,8 @@ void OpenEditor() {
     }
     g_wallRead = false;
     LoadClock();
+    g_partsRead = {};
+    LoadLockParts();
     ImportConfig();
     LoadTheme();
     g_form = CreateWindowExW(WS_EX_COMPOSITED, kFormClass, L"Place Lock Screen Widgets",
